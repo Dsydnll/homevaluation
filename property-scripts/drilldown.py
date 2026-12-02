@@ -34,6 +34,7 @@ ap.add_argument("--mem", default="3GB", help="DuckDB memory_limit")
 ap.add_argument("--chunk", type=int, default=1500, help="areas per write chunk")
 ap.add_argument("--pub", default=None, help="(02.12) publication date of the Land Registry file, YYYY-MM-DD (default: the file's date)")
 ap.add_argument("--repeat", action="store_true", help="(PM 02.12) also write repeat.json: repeat-sales changes over 5, 10 years and since 1995")
+ap.add_argument("--levels", default=None, help="(02.12) comma list: build only these levels (e.g. sector); index and repeat files get a -partial suffix")
 ap.add_argument("--repeat-only", action="store_true", help="write repeat.json only (no area files)")
 ap.add_argument("--psm-study2", action="store_true", help="(PM 02.12) price per m2 pre-switch checks, back-tested monthly against repeat sales; writes psm-study2.json only")
 ap.add_argument("--psm-monthly", action="store_true", help="(Tim 02.12, experiment) write psm-monthly/<level>/<slug>.json and psm-study.json only")
@@ -248,6 +249,8 @@ LEVELS = [  # (level name, column, primary parent level)
     ("country", "k0", None), ("region", "k1", "country"), ("county", "k2", "region"), ("council", "k3", "county"),
     ("town", "k4", "council"), ("postcode-area", "k5", "region"), ("district", "k6", "postcode-area"),
     ("sector", "k7", "district")]
+RUN_LEVELS = [x for x in LEVELS if not A.levels or x[0] in A.levels.split(",")]
+PARTIAL = "-partial" if A.levels else ""
 COL = {l: c for l, c, _ in LEVELS}
 PARENT = {l: p for l, _, p in LEVELS}
 # which higher levels we record (modal by number of sales) for each level: breadcrumbs and cross-links
@@ -419,9 +422,9 @@ def build_level(lv, col):
       with b as (select k, t, nb, price / fa v, (mi > {TO} - 12) c from x where fa > 0 and mi > {TO} - 24),
       e as (select k, t g, c, v from b where nb = 'N' union all select k, 'E', c, v from b where nb = 'N'
             union all select k, 'A', c, v from b)
-      select k, g, c, n, md, list_avg(list_slice(l, cu + 1, n - cu)) tm from (
-        select k, g, c, count(*) n, median(v) md, list_sort(list(v)) l,
-               case when count(*) >= 40 then floor(count(*) * 0.025)::int else 0 end cu from e group by all)
+      r as (select *, row_number() over (partition by k, g, c order by v) rn, count(*) over (partition by k, g, c) nn from e)
+      select k, g, c, count(*) n, median(v) md,
+        avg(v) filter (where nn < 40 or (rn > floor(nn * 0.025) and rn <= nn - floor(nn * 0.025))) tm from r group by all
       union all
       select k, 'W' || t, true, count(*), null, null from x where nb = 'N' and mi between {2016 * 12} and {TO} - 12 group by k, t""")
     # 5. long-run: 12-month windows ending TO, TO-1y, TO-5y, TO-10y, and calendar 1995
@@ -630,7 +633,7 @@ def build_repeat():
     print(f"  repeat pairs: {NP[0]:,} | periods: {P}", flush=True)
     WIN = {"1": 1, "5": 5, "10": 10, "all": P - 1}  # (02.12) "1" for the price per m2 experiment's comparison
     out, kept = {}, {}
-    for lv, col, _ in LEVELS:
+    for lv, col, _ in RUN_LEVELS:
         cur = con.execute(f"""select {col} k, tk, q1, q2, count(*) n, sum(dl) sy, sum(dl * dl) syy from (
             select {col}, t tk, q1, q2, dl from rp where {col} is not null union all select {col}, 'A', q1, q2, dl from rp where {col} is not null)
           group by all order by k, tk""")
@@ -681,7 +684,7 @@ def build_repeat():
             solve(*cur_key, grp)
         step(f"{lv}: repeat", t0)
     q("drop table rp")
-    with open(os.path.join(OUT, "repeat.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(OUT, f"repeat{PARTIAL}.json"), "w", encoding="utf-8") as f:
         json.dump({"to": A.to, "periods_end": A.to, "min_pairs": 50, "max_se": 3.5, "areas": out}, f, separators=(",", ":"), ensure_ascii=False)
     print("  repeat figures kept (area x type):", kept, flush=True)
 
@@ -1035,14 +1038,26 @@ if A.repeat_only:
             os.remove(f_)
     sys.exit(0)
 
-for lv, col, _ in LEVELS:
+for lv, col, _ in RUN_LEVELS:
     build_level(lv, col)
+# (02.12) with --levels, the index still covers every level: the other levels' rows from the hierarchy and a cheap 60-month count
+if A.levels:
+    done_lv = {x[0] for x in RUN_LEVELS}
+    for lv, col, _ in LEVELS:
+        if lv in done_lv:
+            continue
+        n5s = {k: n for k, n in rows(f"select {col} k, count(*) from s where {col} is not null {FILT[lv]} and mi > {TO} - 60 group by 1")}
+        for k in sorted(AREAS[lv]):
+            a = AREAS[lv][k]
+            par = ref(PARENT[lv], UP[lv].get(k, {}).get(PARENT[lv])) if PARENT[lv] else None
+            INDEX.append({"l": lv, "nm": a["name"], "s": a["slug"], "p": par, "n12": a["n12"], "n5": int(n5s.get(k, 0))})
+    PARTIAL = ""
 
 # ---------------------------------------------------------------- outputs
 t0 = time.time()
 flush_pq()
 PQW.close()
-with open(os.path.join(OUT, "index.json"), "w", encoding="utf-8") as f:
+with open(os.path.join(OUT, f"index{PARTIAL}.json"), "w", encoding="utf-8") as f:
     json.dump({"to": A.to, "pv": ym(TO - 11), "cmp12": CMP12, "pub": PUB, "areas": INDEX}, f, separators=(",", ":"), ensure_ascii=False)
 step("parquet+index", t0)
 
