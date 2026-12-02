@@ -434,8 +434,11 @@ def build_level(lv, col, part=None):
       with b as (select k, price, t, case when mi > {TO} - 12 then 0 when mi between {TO} - 23 and {TO} - 12 then 1
                    when mi between {TO} - 71 and {TO} - 60 then 5 when mi between {TO} - 131 and {TO} - 120 then 10
                    when mi between {M0} and {M0 + 11} then 95 end w from x),
-      e as (select k, price, t tk, w from b where w is not null union all select k, price, 'A', w from b where w is not null)
-      select k, tk, w, count(*) n, median(price) md from e group by all""")
+      e as (select k, price, t tk, w from b where w is not null union all select k, price, 'A', w from b where w is not null),
+      r as (select *, row_number() over (partition by k, tk, w order by price) rn, count(*) over (partition by k, tk, w) nn from e)
+      -- (Tim 02.12, averages by default) tm = the trimmed average (top and bottom 2.5% left out, as the headline average)
+      select k, tk, w, count(*) n, median(price) md,
+        avg(price) filter (where rn > floor(nn * 0.025) and rn <= nn - floor(nn * 0.025)) tm from r group by all""")
     step(f"{lv}: sql", t0)
 
     t1 = time.time()
@@ -454,8 +457,8 @@ def build_level(lv, col, part=None):
             Y.setdefault(k, {})[(tk, y)] = (n, md, mn)
         for k, g, c, n, md, q1, q3 in rows("select * from r_p where k between ? and ?", [lo, hi]):
             P.setdefault(k, {})[(g, c)] = (n, md, q1, q3)
-        for k, tk, w, n, md in rows("select * from r_l where k between ? and ?", [lo, hi]):
-            L.setdefault(k, {})[(tk, w)] = (n, md)
+        for k, tk, w, n, md, tm in rows("select * from r_l where k between ? and ?", [lo, hi]):
+            L.setdefault(k, {})[(tk, w)] = (n, md, tm)
         PY.clear()
         for k, g, c, n, md, tm in rows("select * from r_py where k between ? and ?", [lo, hi]):
             PY.setdefault(k, {})[(g, c)] = (n, md, tm)
@@ -582,16 +585,19 @@ def write_area(lv, k, H, M, Y, P, L):
     # 5. long run
     lr = {}
     for tk in TYPES:
-        n0, md0 = L.get((tk, 0), (0, None))
+        n0, md0, tm0 = L.get((tk, 0), (0, None, None))
         if not n0 and not any(key[0] == tk for key in L):
             continue
-        row = {"n0": n0, "md0": r0(md0)}
+        row = {"n0": n0, "md0": r0(md0), "tm0": r0(tm0)}
         for w in LR_W:
-            nw, mdw = L.get((tk, w), (0, None))
+            nw, mdw, tmw = L.get((tk, w), (0, None, None))
             yrs = w if w != 95 else (TO - (M0 + 11)) / 12
             cg = pct(md0, mdw)
             ca = round(((md0 / mdw) ** (1 / yrs) - 1) * 100, 2) if md0 and mdw else None
-            row[str(w)] = {"n": nw, "md": r0(mdw), "c": cg, "pa": ca, "tr": tier(n0, nw)}
+            # (Tim 02.12) the same on the trimmed average: tm, ct (change), pat (per year)
+            ct = pct(tm0, tmw)
+            pat = round(((tm0 / tmw) ** (1 / yrs) - 1) * 100, 2) if tm0 and tmw else None
+            row[str(w)] = {"n": nw, "md": r0(mdw), "c": cg, "pa": ca, "tm": r0(tmw), "ct": ct, "pat": pat, "tr": tier(n0, nw)}
             PQ.append({**base, "fs": "lr", "t": tk, "nb": "A", "g": None, "w": w, "n": n0, "md": r0(md0), "mn": None, "tm": None,
                        "q1": None, "q3": None, "n_p": nw, "md_p": r0(mdw), "mn_p": None, "tm_p": None, "chg_md": cg,
                        "chg_mn": None, "chg_tm": None, "chg_n": None, "cagr": ca, "tier": tier(n0, nw)})
