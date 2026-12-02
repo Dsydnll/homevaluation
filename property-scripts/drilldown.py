@@ -35,6 +35,7 @@ ap.add_argument("--chunk", type=int, default=1500, help="areas per write chunk")
 ap.add_argument("--pub", default=None, help="(02.12) publication date of the Land Registry file, YYYY-MM-DD (default: the file's date)")
 ap.add_argument("--repeat", action="store_true", help="(PM 02.12) also write repeat.json: repeat-sales changes over 5, 10 years and since 1995")
 ap.add_argument("--levels", default=None, help="(02.12) comma list: build only these levels (e.g. sector); index and repeat files get a -partial suffix")
+ap.add_argument("--parts", type=int, default=1, help="(02.12) build the sector level in this many key ranges (less temp disk)")
 ap.add_argument("--repeat-only", action="store_true", help="write repeat.json only (no area files)")
 ap.add_argument("--psm-study2", action="store_true", help="(PM 02.12) price per m2 pre-switch checks, back-tested monthly against repeat sales; writes psm-study2.json only")
 ap.add_argument("--psm-monthly", action="store_true", help="(Tim 02.12, experiment) write psm-monthly/<level>/<slug>.json and psm-study.json only")
@@ -376,9 +377,10 @@ def flush_pq():  # (02.12) stream parquet rows per chunk: holding ~1M row dicts 
         PQ.clear()
 
 
-def build_level(lv, col):
+def build_level(lv, col, part=None):
+    """part = (lo, hi): only the areas whose key is in that range (sectors in parts, so DuckDB's spill fits the disk)"""
     t0 = time.time()
-    flt = FILT[lv]
+    flt = FILT[lv] + (f" and {col} between '{part[0]}' and '{part[1]}'" if part else "")
     q(f"create or replace temp view x as select {col} k, mi, price, t, nb, fa from s where {col} is not null {flt}")
     # 1. last 12 months vs previous 12, by type x new-build (A = all), trimmed mean drops floor(2.5% n) each end
     q(f"""create or replace temp table r_h as
@@ -421,7 +423,7 @@ def build_level(lv, col):
     q(f"""create or replace temp table r_py as
       with b as (select k, t, nb, price / fa v, (mi > {TO} - 12) c from x where fa > 0 and mi > {TO} - 24),
       e as (select k, t g, c, v from b where nb = 'N' union all select k, 'E', c, v from b where nb = 'N'
-            union all select k, 'A', c, v from b)
+            union all select k, 'A', c, v from b),
       r as (select *, row_number() over (partition by k, g, c order by v) rn, count(*) over (partition by k, g, c) nn from e)
       select k, g, c, count(*) n, median(v) md,
         avg(v) filter (where nn < 40 or (rn > floor(nn * 0.025) and rn <= nn - floor(nn * 0.025))) tm from r group by all
@@ -437,7 +439,7 @@ def build_level(lv, col):
     step(f"{lv}: sql", t0)
 
     t1 = time.time()
-    keys = sorted(AREAS[lv])
+    keys = [k for k in sorted(AREAS[lv]) if not part or part[0] <= k <= part[1]]
     d = os.path.join(OUT, "areas", lv)
     os.makedirs(d, exist_ok=True)
     for i in range(0, len(keys), A.chunk):
@@ -1039,7 +1041,13 @@ if A.repeat_only:
     sys.exit(0)
 
 for lv, col, _ in RUN_LEVELS:
-    build_level(lv, col)
+    if lv == "sector" and A.parts > 1:
+        ks = sorted(AREAS[lv])
+        n_ = -(-len(ks) // A.parts)
+        for i_ in range(0, len(ks), n_):
+            build_level(lv, col, (ks[i_], ks[min(i_ + n_, len(ks)) - 1]))
+    else:
+        build_level(lv, col)
 # (02.12) with --levels, the index still covers every level: the other levels' rows from the hierarchy and a cheap 60-month count
 if A.levels:
     done_lv = {x[0] for x in RUN_LEVELS}
