@@ -419,7 +419,11 @@ def build_level(lv, col, part=None):
       with b as (select k, price / fa v, case when t = 'F' then 'F' else 'H' end g, (mi > {TO} - 12) c
                  from x where fa > 0 and mi > {TO} - 24),
       e as (select k, v, g, c from b union all select k, v, 'A', c from b)
-      select k, g, c, count(*) n, median(v) md, quantile_cont(v, 0.25) q1, quantile_cont(v, 0.75) q3 from e group by all""")
+      select k, g, c, count(*) n, median(v) md, quantile_cont(v, 0.25) q1, quantile_cont(v, 0.75) q3,
+        -- (Tim 03.12) averages lead: trimmed average price per m2 (top and bottom 2.5% left out)
+        avg(v) filter (where v between lo and hi) tm
+      from e join (select k k2, g g2, c c2, quantile_cont(v, 0.025) lo, quantile_cont(v, 0.975) hi from e group by all) qq on qq.k2 = e.k and qq.g2 = e.g and qq.c2 = e.c
+      group by k, g, c""")
     # 4b. (Tim 02.12) THE 1-year change, price per m2: by type of existing home (D/S/T/F), all existing homes (E), all homes (A)
     q(f"""create or replace temp table r_py as
       with b as (select k, t, nb, price / fa v, (mi > {TO} - 12) c from x where fa > 0 and mi > {TO} - 24),
@@ -456,8 +460,8 @@ def build_level(lv, col, part=None):
             M.setdefault(k, {})[(tk, mi)] = (n, md, r3, mn, a3, r12, a12)
         for k, tk, y, n, md, mn in rows("select * from r_y where k between ? and ?", [lo, hi]):
             Y.setdefault(k, {})[(tk, y)] = (n, md, mn)
-        for k, g, c, n, md, q1, q3 in rows("select * from r_p where k between ? and ?", [lo, hi]):
-            P.setdefault(k, {})[(g, c)] = (n, md, q1, q3)
+        for k, g, c, n, md, q1, q3, tm in rows("select k, g, c, n, md, q1, q3, tm from r_p where k between ? and ?", [lo, hi]):
+            P.setdefault(k, {})[(g, c)] = (n, md, q1, q3, tm)
         for k, tk, w, n, md, tm in rows("select * from r_l where k between ? and ?", [lo, hi]):
             L.setdefault(k, {})[(tk, w)] = (n, md, tm)
         PY.clear()
@@ -574,10 +578,10 @@ def write_area(lv, k, H, M, Y, P, L):
     # 4. price per m2
     p = {}
     for g in ("A", "H", "F"):
-        n, md, q1, q3 = P.get((g, True), (0, None, None, None))
-        np_, mdp, q1p, q3p = P.get((g, False), (0, None, None, None))
+        n, md, q1, q3, tm = P.get((g, True), (0, None, None, None, None))
+        np_, mdp, q1p, q3p, tmp_ = P.get((g, False), (0, None, None, None, None))
         f = {"n": n, "md": r0(md), "q1": r0(q1), "q3": r0(q3), "np": np_, "mdp": r0(mdp), "q1p": r0(q1p), "q3p": r0(q3p),
-             "c": pct(md, mdp), "tr": tier(n, np_)}
+             "c": pct(md, mdp), "tr": tier(n, np_), "tm": r0(tm), "tmp": r0(tmp_), "ct": pct(tm, tmp_)}
         p[g] = f
         if n or np_:
             PQ.append({**base, "fs": "psm", "t": None, "nb": None, "g": g, "w": None, "n": n, "md": f["md"], "mn": None, "tm": None,
