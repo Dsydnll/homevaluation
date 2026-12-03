@@ -698,6 +698,7 @@ def build_repeat():
 
 
 # ---------------------------------------------------------------- (Tim 02.12) EXPERIMENT: monthly price per m2 vs median price
+# (Tim 03.12) plus the plain averages (mn, a3, a12) beside the medians, for the side-by-side average | median charts.
 # For every area: monthly median price per m2 (sales with an EPC floor area), its 3-month and 12-month pooled medians, and the same
 # for the price itself (all sales), so the two can be compared month by month. psm-study.json measures, per area, over the 10 years
 # of complete months (to TO-12, before late registrations): month-to-month volatility (s.d. of % changes) of the monthly median and of
@@ -712,14 +713,18 @@ def build_psm_monthly():
     for lv, col, _ in LEVELS:
         q(f"""create or replace temp table pm as
           with x as (select {col} k, mi, price, case when fa > 0 then price / fa end v from s where {col} is not null {FILT[lv]}),
-          m as (select k, mi, count(*) n, median(price) md, count(v) nf, median(v) pv from x group by all),
+          m as (select k, mi, count(*) n, median(price) md, count(v) nf, median(v) pv, avg(price) mn, avg(v) pva from x group by all),
           w as (select k, mi, median(price) over (partition by k order by mi range between 2 preceding and current row) r3,
-                  median(price) over (partition by k order by mi range between 11 preceding and current row) r12 from x),
+                  median(price) over (partition by k order by mi range between 11 preceding and current row) r12,
+                  avg(price) over (partition by k order by mi range between 2 preceding and current row) a3,
+                  avg(price) over (partition by k order by mi range between 11 preceding and current row) a12 from x),
           wv as (select k, mi, median(v) over (partition by k order by mi range between 2 preceding and current row) p3,
-                  median(v) over (partition by k order by mi range between 11 preceding and current row) p12 from x where v is not null),
-          w1 as (select k, mi, any_value(r3) r3, any_value(r12) r12 from w group by all),
-          wv1 as (select k, mi, any_value(p3) p3, any_value(p12) p12 from wv group by all)
-          select m.k, m.mi, m.n, m.md, m.nf, m.pv, w1.r3, w1.r12, wv1.p3, wv1.p12 from m
+                  median(v) over (partition by k order by mi range between 11 preceding and current row) p12,
+                  avg(v) over (partition by k order by mi range between 2 preceding and current row) q3,
+                  avg(v) over (partition by k order by mi range between 11 preceding and current row) q12 from x where v is not null),
+          w1 as (select k, mi, any_value(r3) r3, any_value(r12) r12, any_value(a3) a3, any_value(a12) a12 from w group by all),
+          wv1 as (select k, mi, any_value(p3) p3, any_value(p12) p12, any_value(q3) q3, any_value(q12) q12 from wv group by all)
+          select m.k, m.mi, m.n, m.md, m.nf, m.pv, w1.r3, w1.r12, wv1.p3, wv1.p12, m.mn, m.pva, w1.a3, w1.a12, wv1.q3, wv1.q12 from m
           left join w1 using (k, mi) left join wv1 using (k, mi) where m.mi >= {M0}""")
         os.makedirs(os.path.join(d0, lv), exist_ok=True)
         cur = con.execute("select * from pm order by k, mi")
@@ -727,18 +732,19 @@ def build_psm_monthly():
             a = AREAS[lv].get(k)
             if not a:
                 return
-            arr = {f: [None] * NM for f in ("md", "pv", "r3", "r12", "p3", "p12")}
+            arr = {f: [None] * NM for f in ("md", "pv", "r3", "r12", "p3", "p12", "mn", "pva", "a3", "a12", "q3", "q12")}
             n, nf = [0] * NM, [0] * NM
-            for _, mi, nn, md, nnf, pv, r3, r12, p3, p12 in rows_:
+            for _, mi, nn, md, nnf, pv, r3, r12, p3, p12, mn, pva, a3, a12, q3, q12 in rows_:
                 j = mi - M0
                 if j < 0 or j >= NM:
                     continue
                 n[j], nf[j] = nn, nnf
-                for f_, v_ in (("md", md), ("pv", pv), ("r3", r3), ("r12", r12), ("p3", p3), ("p12", p12)):
+                for f_, v_ in (("md", md), ("pv", pv), ("r3", r3), ("r12", r12), ("p3", p3), ("p12", p12),
+                               ("mn", mn), ("pva", pva), ("a3", a3), ("a12", a12), ("q3", q3), ("q12", q12)):
                     arr[f_][j] = r0(v_)
             js = {"l": lv, "s": a["slug"], "nm": a["name"], "to": A.to, "ms": ym(M0), "pv_from": ym(TO - 11),
-                  "n": n, "nf": nf, "price": {"md": arr["md"], "r3": arr["r3"], "r12": arr["r12"]},
-                  "psm": {"md": arr["pv"], "r3": arr["p3"], "r12": arr["p12"]}}
+                  "n": n, "nf": nf, "price": {"md": arr["md"], "r3": arr["r3"], "r12": arr["r12"], "mn": arr["mn"], "a3": arr["a3"], "a12": arr["a12"]},
+                  "psm": {"md": arr["pv"], "r3": arr["p3"], "r12": arr["p12"], "mn": arr["pva"], "a3": arr["q3"], "a12": arr["q12"]}}
             with open(os.path.join(d0, lv, f"{a['slug']}.json"), "w", encoding="utf-8") as f:
                 json.dump(js, f, separators=(",", ":"))
             # study: complete months TO-131+11 .. TO-12
