@@ -15,7 +15,7 @@ Council lookup json
 Levels: country > region > county > council > town; country > region > postcode area > district > sector.
 Output: <out>/areas/<level>/<slug>.json, areas.parquet, index.json, run_stats.json. Schema: README-drilldown.md.
 """
-import argparse, gc, json, os, re, sys, time
+import argparse, gc, json, math, os, re, sys, time
 
 import duckdb
 
@@ -38,6 +38,7 @@ ap.add_argument("--levels", default=None, help="(02.12) comma list: build only t
 ap.add_argument("--parts", type=int, default=1, help="(02.12) build the sector level in this many key ranges (less temp disk)")
 ap.add_argument("--repeat-only", action="store_true", help="write repeat.json only (no area files)")
 ap.add_argument("--psm-study2", action="store_true", help="(PM 02.12) price per m2 pre-switch checks, back-tested monthly against repeat sales; writes psm-study2.json only")
+ap.add_argument("--psm-size", action="store_true", help="(Tim 03.12) with --psm-monthly: also write psm-size/<level>/<slug>.json, price per m2 by floor area")
 ap.add_argument("--psm-monthly", action="store_true", help="(Tim 02.12, experiment) write psm-monthly/<level>/<slug>.json and psm-study.json only")
 A = ap.parse_args()
 
@@ -1038,8 +1039,50 @@ if A.psm_study2:
         if os.path.exists(f_):
             os.remove(f_)
     sys.exit(0)
+
+def build_psm_size():
+    """(Tim 03.12, "likes the size curve") price per m2 by floor area for each area and type: existing homes sold in the 12 months to
+    TO, each moved to TO by its council's monthly index for the type (3-month trailing, size-band controlled), then a line of
+    log price per m2 on log floor area. Points only inside the sizes that actually sold there (5th-95th percentile)."""
+    t0 = time.time()
+    d0 = os.path.join(OUT, "psm-size")
+    q(f"""create or replace temp table zs as select k0,k1,k2,k3,k4,k5,k6,k7, t, fa, mi, ln(price / fa) lp,
+          case when fa<50 then 0 when fa<70 then 1 when fa<90 then 2 when fa<110 then 3 when fa<140 then 4 when fa<180 then 5 else 6 end bnd
+        from s where nb = 'N' and fa between 15 and 1000 and t in ('D','S','T','F') and mi between {TO} - 13 and {TO} and price / fa between 100 and 40000""")
+    q("""create or replace temp table zb as select k3, t, bnd, avg(lp) b from zs group by all""")
+    q("""create or replace temp table zl as select k3, t, mi, avg(lp - b) l from zs join zb using (k3, t, bnd) group by all""")
+    q("""create or replace temp table zi as select k3, t, mi, avg(l) over (partition by k3, t order by mi rows between 2 preceding and current row) sm from zl""")
+    q(f"""create or replace temp table za as select zs.*, lp + coalesce(e.sm - m.sm, 0) v from zs
+          left join zi m on m.k3 = zs.k3 and m.t = zs.t and m.mi = zs.mi left join zi e on e.k3 = zs.k3 and e.t = zs.t and e.mi = {TO}
+          where zs.mi > {TO} - 12""")
+    SIZES = [50, 60, 70, 80, 90, 100, 120, 140, 160, 180, 200, 250]
+    nfiles = 0
+    for lv, col, _ in RUN_LEVELS:
+        os.makedirs(os.path.join(d0, lv), exist_ok=True)
+        res = {}
+        for k, t, n, b, i, f, lo, hi in rows(f"""select {col}, t, count(*), regr_slope(v, ln(fa)), regr_intercept(v, ln(fa)), avg(exp(v)) / exp(avg(v)),
+                 quantile_cont(fa, 0.05), quantile_cont(fa, 0.95) from za where {col} is not null {FILT[lv]} group by all"""):
+            if n < 10 or b is None:
+                continue
+            pts = [[z, r0(math.exp(i + b * math.log(z)) * f)] for z in SIZES if lo <= z <= hi]
+            if pts:
+                res.setdefault(k, {})[t] = {"n": n, "pts": pts}
+        for k, ty in res.items():
+            a = AREAS[lv].get(k)
+            if not a:
+                continue
+            with open(os.path.join(d0, lv, a["slug"] + ".json"), "w") as fo:
+                json.dump({"l": lv, "s": a["slug"], "nm": a["name"], "to": A.to, "types": ty}, fo, separators=(",", ":"))
+            nfiles += 1
+    print(f"  psm-size: {nfiles:,} files ({time.time() - t0:.0f}s)", flush=True)
+
 if A.psm_monthly:
     build_psm_monthly()
+    if A.psm_size:
+        try:
+            build_psm_size()
+        except Exception as e_:   # the size curve must never block the monthly files
+            print("  psm-size FAILED:", repr(e_)[:300], flush=True)
     con.close()
     for f_ in (WORKDB, WORKDB + ".wal"):
         if os.path.exists(f_):
