@@ -15,6 +15,7 @@ Council lookup json
 Levels: country > region > county > council > town; country > region > postcode area > district > sector.
 Output: <out>/areas/<level>/<slug>.json, areas.parquet, index.json, run_stats.json. Schema: README-drilldown.md.
 """
+from plain_first import plain_first  # noqa: E402 (PM 10.12)
 import argparse, gc, json, math, os, re, sys, time
 
 import duckdb
@@ -619,6 +620,8 @@ def write_area(lv, k, H, M, Y, P, L):
     py_ = py_figure(lv, PY.get(k))
     if py_:
         doc["h"]["PY"] = py_
+    # (Tim 25.11 "Average prices are average prices", PM 10.12) plain averages in front, the fixed-mix figures as an extra view (fxv)
+    plain_first(doc, TO)
     js = json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
     with open(os.path.join(OUT, "areas", lv, a["slug"] + ".json"), "w", encoding="utf-8") as f:
         f.write(js)
